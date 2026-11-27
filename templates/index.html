@@ -12,8 +12,9 @@
     <h1>大页连续内存整理演练台</h1>
     <p class="subtitle">
       SQLite 模拟 16 个 4 KiB 槽与后备盘。选择首槽为 4 的倍数的连续 4 槽，
-      按“搬页 / 写回”限额整理；可在暂停整理期间让原虚拟机继续按磁盘页号读写，
-      并验证缺页重缓存、直读直写以及写回失败后的整批事务回滚。
+      按“搬页 / 写回 / 正文字节上限”整理；新格式页小差异只写 ≤256 B 增量，
+      可暂存首个待写回页后暂停提交，并验证缺页重缓存、暂停期直写、
+      重启恢复以及写回失败后的整批事务回滚。
     </p>
     <div class="stats">
       <span class="chip">空槽 <b>{{ state.stats.free_slots }}</b></span>
@@ -25,6 +26,12 @@
         <span class="chip">空闲槽 <b>{{ state.stats.free_slots }}</b>（目标 0 时区外仅 #15）</span>
       {% endif %}
       <span class="chip">新VM槽 <b>{{ state.stats.new_vm_slots }}</b></span>
+      <span class="chip bytes-direct" title="区外无空槽时来宾直写后备盘实际写入的 UTF-8 正文字节累计；元数据与 SQLite 文件开销不计">
+        直写正文 <b>{{ state.stats.direct_write_utf8_bytes }}</b> B
+      </span>
+      <span class="chip bytes-compact" title="成功整理（提交）的搬页/写回实际写入后备盘的 UTF-8 正文字节累计；回滚批次不计">
+        整理写回正文 <b>{{ state.stats.compaction_write_utf8_bytes }}</b> B
+      </span>
     </div>
   </div>
   <form method="post" action="{{ url_for('ui_reset') }}"
@@ -134,6 +141,12 @@
             <input type="number" name="writeback_quota" min="0" max="4"
                    value="{{ batch.writeback_quota if batch else 1 }}">
           </label>
+          <label class="field" title="本批（含暂存）最多实际写入后备盘的 UTF-8 正文字节；留空表示不限">
+            本批正文字节上限（留空不限）
+            <input type="number" name="byte_budget" min="0" step="1"
+                   placeholder="例如 256 / 4096"
+                   value="{{ batch.byte_budget if batch and batch.byte_budget is not none else '' }}">
+          </label>
           <label class="check-field">
             <input type="checkbox" name="fail_enabled" value="1"
                    {% if batch and batch.fail_on_writeback_index > 0 %}checked{% endif %}>
@@ -143,16 +156,22 @@
             次写回失败
           </label>
         </div>
+        <p class="small muted" style="margin:8px 0 0">
+          新格式页等长改写且 UTF-8 差异落在连续 64 字节内时，每页最多写 256 字节正文；
+          旧 SQLite 库可直接打开，旧页首次改写按整页转换计费；变长改写按完整正文计费。暂存也占本批额度。
+        </p>
         <div class="btn-row">
           <button type="submit" name="action" value="pause">选定本批动作并暂停整理</button>
+          <button class="secondary" type="submit" name="action" value="stage">选定并暂存首个待写回页</button>
           <button class="secondary" type="submit" name="action" value="run">选定并直接执行</button>
         </div>
       </form>
 
       {% if batch %}
         <h3>当前/最近批次 #{{ batch.id }}
-          <span class="status {{ batch.status }}">
-            {% if batch.status == 'paused' %}整理暂停中
+          <span class="status {{ batch.status }} {% if batch.phase == 'staged' %}staged{% endif %}">
+            {% if batch.phase == 'staged' or batch.status == 'staged' %}已暂存 · 提交暂停中
+            {% elif batch.status == 'paused' %}整理暂停中
             {% elif batch.status == 'rolled_back' %}失败已回滚，可继续重试
             {% elif batch.status == 'applied' %}本批已完成，尚差槽位
             {% elif batch.status == 'allocated' %}四槽已分配新VM
@@ -167,8 +186,31 @@
         <p class="small muted">
           目标槽 <b>{{ batch.target_slots |join(', ') }}</b>；
           搬页限额 {{ batch.move_quota }}，写回限额 {{ batch.writeback_quota }}；
-          故障注入：第 {{ batch.fail_on_writeback_index if batch.fail_on_writeback_index else '—' }} 次写回。
+          正文字节上限
+          <b>{{ batch.byte_budget if batch.byte_budget is not none else '不限' }}</b>
+          {% if batch.byte_budget is not none %}
+            （暂存/已用 <b>{{ batch.staged_bytes or 0 }}</b> B，剩余
+            <b>{{ batch.byte_remaining if batch.byte_remaining is not none else batch.byte_budget }}</b> B）
+          {% endif %}
+          ；故障注入：第 {{ batch.fail_on_writeback_index if batch.fail_on_writeback_index else '—' }} 次写回。
         </p>
+
+        {% if batch.staging and batch.staging|length > 0 %}
+          <div class="info-box staging-box">
+            <b>已落盘暂存（提交前）：</b>
+            <ul class="staging-list">
+              {% for st in batch.staging %}
+                <li>
+                  P{{ '%02d'|format(st.page_id) }}（槽 {{ st.slot_no }}）·
+                  类型 <code>{{ st.kind }}</code> ·
+                  计费 <b>{{ st.body_bytes }}</b> UTF-8 正文字节
+                  {% if st.window_bytes is not none %}· 差异窗口 {{ st.window_bytes }} B @offset {{ st.byte_offset }}{% endif %}
+                  · 暂存正文已持久化，但槽位照旧、回源仍读已生效盘页；继续时若最新页文与盘上原文未变且仍入选则复用。
+                </li>
+              {% endfor %}
+            </ul>
+          </div>
+        {% endif %}
 
         {% if batch.preliminary_plan %}
           <h3>选定时的初定动作</h3>
@@ -186,8 +228,8 @@
           </ul>
         {% endif %}
 
-        {% if state.live_plan and batch.status in ['paused', 'rolled_back'] %}
-          <h3>继续时将按当前脏页/空槽重算</h3>
+        {% if state.live_plan and batch.status in ['paused', 'staged', 'rolled_back'] %}
+          <h3>继续时将按最新页文 / 盘上原文 / 槽位重算</h3>
           {% if state.live_plan.error %}
             <div class="error-box">{{ state.live_plan.error }}</div>
           {% else %}
@@ -197,6 +239,13 @@
               <span class="count-pill move">实际计划搬页 {{ state.live_plan.moves }}</span>
               <span class="count-pill wb">实际计划写回 {{ state.live_plan.writebacks }}</span>
               <span class="count-pill">暂缓 {{ state.live_plan.deferred }}</span>
+              <span class="count-pill wb">计划正文 {{ state.live_plan.planned_body_bytes }} B</span>
+              {% if state.live_plan.reused_staging %}
+                <span class="count-pill clean">复用暂存 {{ state.live_plan.reused_staging }} 页</span>
+              {% endif %}
+              {% if state.live_plan.byte_budget is not none %}
+                <span class="count-pill free">字节上限 {{ state.live_plan.byte_budget }} B</span>
+              {% endif %}
             </div>
             <ul class="plan-list">
               {% for a in state.live_plan.actions %}
@@ -205,10 +254,23 @@
             </ul>
           {% endif %}
 
+          <div class="btn-row">
+            <form method="post" action="{{ url_for('ui_stage_batch') }}" class="inline">
+              <input type="hidden" name="batch_id" value="{{ batch.id }}">
+              <button type="submit" class="secondary">暂存首个待写回页并暂停提交</button>
+            </form>
+            <form method="post" action="{{ url_for('ui_recover_restart') }}" class="inline"
+                  onsubmit="return confirm('模拟进程重启：未提交暂存将被撤销并清理，确定？');">
+              <button type="submit" class="ghost">模拟重启恢复（清理未提交暂存）</button>
+            </form>
+          </div>
+
           <form method="post" action="{{ url_for('ui_resume_batch') }}">
             <input type="hidden" name="batch_id" value="{{ batch.id }}">
             <div class="btn-row">
-              <button class="success" type="submit" name="clear_fault" value="0">继续：重算并执行本批</button>
+              <button class="success" type="submit" name="clear_fault" value="0">
+                {% if batch.phase == 'staged' %}提交暂存并继续：重算执行本批{% else %}继续：重算并执行本批{% endif %}
+              </button>
               <button class="secondary" type="submit" name="clear_fault" value="1">清除故障后继续</button>
             </div>
           </form>
@@ -234,6 +296,12 @@
             <span class="count-pill move">实际搬页 {{ batch.result.actual_moves }}</span>
             <span class="count-pill wb">实际写回 {{ batch.result.actual_writebacks }}</span>
             <span class="count-pill clean">干净释放 {{ batch.result.actual_clean_releases }}</span>
+            {% if not batch.result.rolled_back %}
+              <span class="count-pill wb">整理实写正文 {{ batch.result.actual_body_bytes or 0 }} B</span>
+              {% if batch.result.reused_staging %}
+                <span class="count-pill clean">复用暂存 {{ batch.result.reused_staging }} 页</span>
+              {% endif %}
+            {% endif %}
             <span class="count-pill {{ 'free' if batch.result.allocated_to_new_vm else '' }}">
               {{ '已分配新VM' if batch.result.allocated_to_new_vm else ('已全部回滚' if batch.result.rolled_back else '尚未腾齐') }}
             </span>
@@ -244,7 +312,8 @@
               {{ batch.result.attempted_before_failure.moves }}、
               成功写回 {{ batch.result.attempted_before_failure.writebacks_before_failed_ordinal }}、
               干净释放 {{ batch.result.attempted_before_failure.clean_releases }}；
-              ROLLBACK 后这些本批改动均不保留。
+              ROLLBACK 后这些本批改动（含正文计费、格式、计数、槽位）均不保留
+              {% if batch.result.staging_cleaned %}，已落盘暂存也已清理{% endif %}。
             </div>
           {% endif %}
           <ul class="plan-list">
@@ -306,10 +375,14 @@
       </form>
 
       <h3>后备盘 / 页号对照表</h3>
+      <p class="small muted">
+        “实写正文”为该页历次直写/成功写回按新格式规则计费的 UTF-8 字节累计；
+        旧格式页首次改写按整页转换计入，新格式小差异最多计 256 B。元数据与 SQLite 文件开销不计。
+      </p>
       <div class="table-wrap">
         <table>
           <thead>
-            <tr><th>页号</th><th>当前缓存槽</th><th>写盘次数</th><th>后备盘内容</th></tr>
+            <tr><th>页号</th><th>当前缓存槽</th><th>格式</th><th>写盘次数</th><th>实写正文 B</th><th>后备盘内容</th></tr>
           </thead>
           <tbody>
             {% for p in state.disk_pages %}
@@ -322,7 +395,15 @@
                     <span class="muted">未缓存 / 直写可能已更新</span>
                   {% endif %}
                 </td>
+                <td>
+                  {% if p.is_new_format %}
+                    <span class="fmt-new" title="等长小差异可按 ≤256B 增量写">新格式</span>
+                  {% else %}
+                    <span class="fmt-old" title="旧格式，首次改写整页转换">旧格式</span>
+                  {% endif %}
+                </td>
                 <td>{{ p.write_count }}</td>
+                <td class="mono">{{ p.write_bytes or 0 }}</td>
                 <td class="mono small">{{ p.content }}</td>
               </tr>
             {% endfor %}

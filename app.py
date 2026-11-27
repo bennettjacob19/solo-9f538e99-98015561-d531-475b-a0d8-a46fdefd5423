@@ -32,8 +32,16 @@ def get_db():
         if str(parent) not in ("", "."):
             parent.mkdir(parents=True, exist_ok=True)
         g.db = sim.connect(db_path)
-        sim.init_db(g.db)
+        # Per-request setup must NOT run restart recovery: a durable staging
+        # pause has to survive across HTTP requests until explicit commit or
+        # an actual process restart (startup block / __main__ below).
+        sim.init_db(g.db, recover=False)
     return g.db
+
+
+def run_startup_recovery() -> dict:
+    with app.app_context():
+        return sim.recover_uncommitted_staging(get_db())
 
 
 @app.teardown_appcontext
@@ -73,6 +81,11 @@ def fail_index_from_data(data: dict[str, Any]) -> int:
     return 0
 
 
+def byte_budget_from_data(data: dict[str, Any]) -> int | None:
+    """Read the per-batch UTF-8 body byte cap under any accepted field name."""
+    return sim.pick_byte_budget(data)
+
+
 # ---------------------------------------------------------------------------
 # HTML form routes
 # ---------------------------------------------------------------------------
@@ -91,24 +104,69 @@ def ui_create_batch():
     db = get_db()
     data = request.form.to_dict(flat=True)
     try:
+        action = data.get("action")
         batch = sim.create_batch(
             db,
             data.get("target_start"),
             data.get("move_quota", 0),
             data.get("writeback_quota", 0),
             fail_index_from_data(data),
-            run_now=data.get("action") == "run",
+            run_now=action == "run",
+            byte_budget=byte_budget_from_data(data),
+            stage_first=action == "stage",
         )
         if batch["status"] == "allocated":
             flash("目标四槽已全部腾出，并立即分配给新虚拟机。", "ok")
-        elif data.get("action") == "run":
+        elif action == "run":
             flash("本批已执行，但四槽尚未腾齐；可按最新状态选择下一批。", "warn")
+        elif action == "stage":
+            flash(
+                "首个待写回页的改动已落盘暂存，提交已暂停：槽位不变、回源仍读已生效盘页；"
+                "可继续让原虚拟机读写，之后再提交/继续。",
+                "info",
+            )
         else:
             flash("本批方案已选定，整理处于暂停状态；此时可让原虚拟机读写或注入故障。", "info")
     except sim.BatchRolledBack as exc:
         flash(str(exc), "error")
     except sim.SimError as exc:
         flash(str(exc), "error")
+    return redirect(url_for("index") + "#compact")
+
+
+@app.post("/ui/batch/stage")
+def ui_stage_batch():
+    db = get_db()
+    form = request.form.to_dict(flat=True)
+    try:
+        batch_id = int(form.get("batch_id") or 0) or sim.get_current_batch_id(db)
+    except (TypeError, ValueError):
+        batch_id = sim.get_current_batch_id(db)
+    try:
+        batch = sim.stage_first_writeback(db, batch_id, form.get("page_id"))
+        used = batch.get("staged_bytes", 0)
+        flash(
+            f"批次 {batch['id']} 的首个待写回页已落盘暂存（计费 {used} UTF-8 正文字节，"
+            "暂存也占本批额度）；提交已暂停，槽位照旧，回源仍读已生效盘页。",
+            "info",
+        )
+    except sim.SimError as exc:
+        flash(str(exc), "error")
+    return redirect(url_for("index") + "#compact")
+
+
+@app.post("/ui/recover-restart")
+def ui_recover_restart():
+    db = get_db()
+    result = sim.recover_uncommitted_staging(db)
+    if result["count"]:
+        flash(
+            f"已模拟重启恢复：清理 {result['count']} 个批次的未提交暂存，"
+            "撤销其正文/格式/计数占用；已成功的来宾改写保留。",
+            "warn",
+        )
+    else:
+        flash("已执行重启恢复检查：没有发现未提交暂存。", "ok")
     return redirect(url_for("index") + "#compact")
 
 
@@ -211,8 +269,51 @@ def api_create_batch():
         data.get("writeback_quota", 0),
         fail_index_from_data(data),
         run_now=bool(data.get("run_now", False)),
+        byte_budget=byte_budget_from_data(data),
+        stage_first=bool(data.get("stage_first", data.get("stage", False))),
     )
     return jsonify(batch_to_response(db, batch)), 201
+
+
+@app.post("/api/batches/stage")
+@app.post("/api/stage")
+@app.post("/api/staging")
+def api_stage_current_batch():
+    db = get_db()
+    data = request_data()
+    batch_id = data.get("batch_id") or sim.get_current_batch_id(db)
+    try:
+        batch = sim.stage_first_writeback(db, batch_id, data.get("page_id"))
+        return jsonify(batch_to_response(db, batch)), 200
+    except sim.BatchRolledBack as exc:
+        response = jsonify({"error": str(exc), "status": "rolled_back", "batch": exc.batch})
+        response.status_code = 409
+        return response
+
+
+@app.post("/api/batches/<int:batch_id>/stage")
+@app.post("/api/batches/<int:batch_id>/staging")
+@app.post("/api/batches/<int:batch_id>/stage-writeback")
+def api_stage_batch(batch_id: int):
+    db = get_db()
+    data = request_data()
+    try:
+        batch = sim.stage_first_writeback(db, batch_id, data.get("page_id"))
+        return jsonify(batch_to_response(db, batch)), 200
+    except sim.BatchRolledBack as exc:
+        response = jsonify({"error": str(exc), "status": "rolled_back", "batch": exc.batch})
+        response.status_code = 409
+        return response
+
+
+@app.post("/api/recover")
+@app.post("/api/restart-recovery")
+@app.post("/api/batches/recover")
+def api_recover():
+    db = get_db()
+    result = sim.recover_uncommitted_staging(db)
+    payload = {"recovery": result, "state": sim.get_state(db)}
+    return jsonify(payload)
 
 
 @app.post("/api/batches/<int:batch_id>/fault")
@@ -281,9 +382,14 @@ def batch_to_response(db, batch):
 
 # With DB_PATH set (as in the container), initialize before Gunicorn forks.
 # Request-scoped initialization also handles `flask run` and test clients.
+# Run restart recovery once here so an uncommitted staging pause left by a
+# previous container/process is undone on boot.
 if os.environ.get("DB_PATH"):
     with app.app_context():
-        get_db()
+        try:
+            sim.recover_uncommitted_staging(get_db())
+        except Exception:  # pragma: no cover - boot-time best effort
+            app.logger.exception("startup staging recovery failed")
 
 
 @app.errorhandler(sim.SimError)
@@ -295,4 +401,11 @@ def handle_sim_error(exc: sim.SimError):
 
 
 if __name__ == "__main__":
+    # Local `python app.py` boot: recover any staging left uncommitted by a
+    # previous run before serving requests.
+    with app.app_context():
+        try:
+            sim.recover_uncommitted_staging(get_db())
+        except Exception:
+            app.logger.exception("startup staging recovery failed")
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "8000")), debug=False)

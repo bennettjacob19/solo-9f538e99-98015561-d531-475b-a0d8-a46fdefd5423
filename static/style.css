@@ -177,3 +177,13 @@ th { position: sticky; top: 0; background: #f8fafc; z-index: 1; }
 @media (max-width: 1000px) { .two-col-bottom { grid-template-columns: 1fr; } }
 .small { font-size: .85rem; }
 code { background: #eef2ff; padding: 1px 5px; border-radius: 5px; }
+
+.chip.bytes-direct { background: var(--green-soft); border-color: #86efac; color: #14532d; }
+.chip.bytes-compact { background: var(--violet-soft); border-color: #c4b5fd; color: #4c1d95; }
+.status.staged { background: #cffafe; color: #155e75; }
+.fmt-new { background: var(--green-soft); color: #166534; border-radius: 6px; padding: 2px 7px; font-size: .76rem; font-weight: 800; white-space: nowrap; }
+.fmt-old { background: #f1f5f9; color: #475569; border-radius: 6px; padding: 2px 7px; font-size: .76rem; font-weight: 800; white-space: nowrap; }
+.staging-box { border-color: #67e8f9; background: #ecfeff; }
+.staging-list { margin: 6px 0 0; padding-left: 18px; display: grid; gap: 4px; }
+form.inline { display: inline; }
+.plan-list .writeback_dirty .byte-tag { color: var(--red); font-weight: 700; }
